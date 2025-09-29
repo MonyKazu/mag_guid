@@ -1,24 +1,16 @@
-// MagnetometerManager.swift
-// 磁力計の制御と地磁気補正処理を管理（取得/計算/通信は既存ロジックを維持）
-// 変更点：保存開始時に「角度ガイド」を同期開始し、保存CSVに角度が入るよう
-// DataRecorder.start(periodSec:startedAt:) を呼ぶのみ（測定ループは非変更）。
-
 import SwiftUI
 import CoreMotion
 
-// 既存のテレメトリ送信先（PCのIP/ポート）
-private let TELEMETRY_HOST = "172.20.10.3"   // ←あなたのPCのIPに合わせてください
+private let TELEMETRY_HOST = "172.16.0.68"   // PCのIP（既存）
 private let TELEMETRY_PORT: UInt16 = 12345
 
-// 追加：ガイド制御用（保存ボタンでスタート/ストップを通知）
-private let GUIDE_HOST = TELEMETRY_HOST      // 同じPCで受けるならそのまま
-private let GUIDE_PORT: UInt16 = 12349       // ガイド制御用の別ポート
-private let GUIDE_PERIOD_SEC: Double = 10.0  // 1周10秒
+private let GUIDE_HOST = TELEMETRY_HOST
+private let GUIDE_PORT: UInt16 = 12349
 
 class MagnetometerManager: ObservableObject {
     private let motionManager = CMMotionManager()
-    
-    // MARK: - UI公開プロパティ
+
+    // MARK: - UI公開
     @Published var magneticData: [MagneticDataPoint] = []
     @Published var statusMessage = "準備完了"
     @Published var isCalibrating = false
@@ -27,170 +19,202 @@ class MagnetometerManager: ObservableObject {
     @Published var currentX: Double = 0.0
     @Published var currentY: Double = 0.0
     @Published var currentZ: Double = 0.0
-    @Published var isRecording = false
-    
+
+    // 一括共有用
+    @Published var lastExportURL: URL?
+
     // MARK: - ベースライン
     private var baselineX: Double = 0.0
     private var baselineY: Double = 0.0
     private var baselineZ: Double = 0.0
-    
-    // MARK: - キャリブレーション一時配列
+
     private var calibrationDataX: [Double] = []
     private var calibrationDataY: [Double] = []
     private var calibrationDataZ: [Double] = []
-    
-    // MARK: - グラフ用リングバッファ
+
     private let maxDataPoints = 100
-    
-    // MARK: - 既存：CSVレコーダ（※DataRecorder は角度対応版を使用）
-    private let recorder = DataRecorder()
-    
-    // MARK: - 既存：UDPテレメトリ送信（CSV: epoch_ms,x,y,z）
+
+    // 送信（既存）
     private let telemetryClient = TelemetryClient(host: TELEMETRY_HOST, port: TELEMETRY_PORT)
-    
-    // MARK: - 追加：ガイド制御（保存開始/停止に同期）
+    // ガイド
     private let guideTx = GuideTelemetry(host: GUIDE_HOST, port: GUIDE_PORT)
-    
+    // 記録
+    private let recorder = DataRecorder()
+
+    // 10°刻み
+    private let angleSteps: [Double] = Array(stride(from: 0.0, through: 350.0, by: 10.0))
+    @Published var angleIndex: Int = 0
+    private let captureDuration: TimeInterval = 5.0
+    private var captureTimer: Timer?
+
+    // 進捗
+    @Published var collectedCount: Int = 0
+    var totalCount: Int { angleSteps.count } // 36
+
     init() {
         setupMagnetometer()
     }
-    
+
     deinit {
         motionManager.stopMagnetometerUpdates()
+        captureTimer?.invalidate()
     }
-    
-    // MARK: - セットアップ
+
     private func setupMagnetometer() {
         if !motionManager.isMagnetometerAvailable {
             statusMessage = "磁力計が利用できません"
         }
-        // 100Hz
-        motionManager.magnetometerUpdateInterval = 0.01
+        motionManager.magnetometerUpdateInterval = 0.01 // 100Hz
     }
-    
+
     // MARK: - 地磁気ベースライン取得（5秒）
     func startCalibration() {
         isCalibrating = true
-        statusMessage = "地磁気ベースライン取得中."
-        
+        statusMessage = "地磁気ベースライン取得中..."
         calibrationDataX.removeAll()
         calibrationDataY.removeAll()
         calibrationDataZ.removeAll()
-        
+
         motionManager.startMagnetometerUpdates(to: .main) { [weak self] (data, _) in
-            guard let self = self,
-                  let magneticField = data?.magneticField else { return }
-            self.calibrationDataX.append(magneticField.x)
-            self.calibrationDataY.append(magneticField.y)
-            self.calibrationDataZ.append(magneticField.z)
+            guard let self = self, let mf = data?.magneticField else { return }
+            self.calibrationDataX.append(mf.x)
+            self.calibrationDataY.append(mf.y)
+            self.calibrationDataZ.append(mf.z)
         }
-        
+
         DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
             self?.completeCalibration()
         }
     }
-    
+
     private func completeCalibration() {
         motionManager.stopMagnetometerUpdates()
-        
         if !calibrationDataX.isEmpty {
             baselineX = calibrationDataX.reduce(0, +) / Double(calibrationDataX.count)
             baselineY = calibrationDataY.reduce(0, +) / Double(calibrationDataY.count)
             baselineZ = calibrationDataZ.reduce(0, +) / Double(calibrationDataZ.count)
             isCalibrated = true
-            statusMessage = String(
-                format: "ベースライン設定完了 (X:%.2f, Y:%.2f, Z:%.2f)",
-                baselineX, baselineY, baselineZ
-            )
+            statusMessage = String(format: "ベースライン設定完了 (X:%.2f, Y:%.2f, Z:%.2f)",
+                                   baselineX, baselineY, baselineZ)
         } else {
             statusMessage = "キャリブレーション失敗"
         }
         isCalibrating = false
     }
-    
-    // MARK: - 測定開始（生→補正→記録/送信/描画）※既存処理は維持
+
+    // MARK: - 測定開始（既存：補正→送信→UI/グラフ）
     func startMeasurement() {
         guard isCalibrated else {
             statusMessage = "先に地磁気ベースラインを取得してください"
             return
         }
-        
         isMeasuring = true
         statusMessage = "測定中..."
         magneticData.removeAll()
-        
-        // 既存：送信開始（60Hz）
+
+        // 収集状態を初期化
+        recorder.resetAll()
+        collectedCount = 0
+        angleIndex = 0
+        lastExportURL = nil
+
         telemetryClient?.start()
-        telemetryClient?.sendInterval = 1.0 / 60.0  // 60Hz（必要なら調整）
-        
+        telemetryClient?.sendInterval = 1.0 / 60.0
+
         motionManager.startMagnetometerUpdates(to: .main) { [weak self] (data, _) in
-            guard let self = self,
-                  let magneticField = data?.magneticField else { return }
-            
-            // 既存：補正（地磁気ベースライン差し引き）
-            let correctedX = magneticField.x - self.baselineX
-            let correctedY = magneticField.y - self.baselineY
-            let correctedZ = magneticField.z - self.baselineZ
-            
-            // 既存：記録（保存ON時のみ DataRecorder に追記）
-            self.recorder.append(timestamp: Date(), x: correctedX, y: correctedY, z: correctedZ)
-            
-            // 既存：UIの現在値
-            self.currentX = correctedX
-            self.currentY = correctedY
-            self.currentZ = correctedZ
-            
-            // 既存：PCへUDP（CSV: epoch_ms,x,y,z）
+            guard let self = self, let mf = data?.magneticField else { return }
+
+            let cx = mf.x - self.baselineX
+            let cy = mf.y - self.baselineY
+            let cz = mf.z - self.baselineZ
+
+            // 5秒収集中のみ、レコーダにサンプル追加
+            self.recorder.appendIfCapturing(x: cx, y: cy, z: cz)
+
+            // UI
+            self.currentX = cx; self.currentY = cy; self.currentZ = cz
+
+            // UDP送信（既存）
             let t = Date().timeIntervalSince1970
-            self.telemetryClient?.send(
-                epochSeconds: t,
-                x: correctedX, y: correctedY, z: correctedZ
-            )
-            
-            // 既存：グラフ用リングバッファ
-            let dataPoint = MagneticDataPoint(
-                timestamp: Date(),
-                x: correctedX,
-                y: correctedY,
-                z: correctedZ
-            )
-            self.magneticData.append(dataPoint)
-            if self.magneticData.count > self.maxDataPoints {
-                self.magneticData.removeFirst()
-            }
+            self.telemetryClient?.send(epochSeconds: t, x: cx, y: cy, z: cz)
+
+            // グラフ
+            let dp = MagneticDataPoint(timestamp: Date(), x: cx, y: cy, z: cz)
+            self.magneticData.append(dp)
+            if self.magneticData.count > self.maxDataPoints { self.magneticData.removeFirst() }
         }
+
+        // ガイド接続開始（位置合わせはユーザー操作に合わせて）
+        guideTx?.start()
+        // 必要ならここでガイドを0°に移動: guideTx?.sendSetAngle(angleDeg: angleSteps[angleIndex])
     }
-    
-    // MARK: - 測定停止
+
     func stopMeasurement() {
         motionManager.stopMagnetometerUpdates()
         isMeasuring = false
         statusMessage = "測定停止"
         telemetryClient?.stop()
+        captureTimer?.invalidate()
     }
-    
-    // MARK: - 保存開始（角度付きで記録 & ガイド開始通知）
-    func startRecording() {
-        // 保存開始の“同一基準時刻”を作る
-        let startDate = Date()
-        // DataRecorder に「1周10秒」と「開始時刻」を渡す（内部で角度を付与して保存）
-        recorder.start(periodSec: GUIDE_PERIOD_SEC, startedAt: startDate)
-        isRecording = true
-        
-        // PC のガイド表示を同期開始（別ポートに JSON 1 行）
-        let epochMs = Int64((startDate.timeIntervalSince1970 * 1000.0).rounded())
+
+    // MARK: - 現在角度で5秒計測（ボタンで開始）。終了後：自動で次角度へ。全取得で一括共有。
+    func captureThisAngleFor5Sec() {
+        guard isMeasuring else {
+            statusMessage = "測定を開始してください"
+            return
+        }
+        // すでに全角度収集済みなら何もしない
+        guard collectedCount < totalCount else {
+            statusMessage = "全角度の収集は完了しています"
+            return
+        }
+
+        let angle = angleSteps[angleIndex]
+        // ガイドを現在角度に合わせる（安全のため毎回送る）
+        guideTx?.sendSetAngle(angleDeg: angle)
+
+        // 収集開始
+        recorder.beginPointCapture(angleDeg: angle)
+        statusMessage = String(format: "%.0f° を5秒計測中...（%d/%d 完了）", angle, collectedCount, totalCount)
+
+        // 5秒後に自動終了
+        captureTimer?.invalidate()
+        captureTimer = Timer.scheduledTimer(withTimeInterval: captureDuration, repeats: false) { [weak self] _ in
+            guard let self = self else { return }
+
+            // 平均行の確定（蓄積）
+            if let _ = self.recorder.endPointCaptureAndCommit() {
+                self.collectedCount += 1
+                self.statusMessage = String(format: "%.0f° 完了（%d/%d）", angle, self.collectedCount, self.totalCount)
+            } else {
+                self.statusMessage = "サンプルが不足しています（やり直してください）"
+                return
+            }
+
+            // 全角度揃ったら一括CSVをエクスポート → 共有
+            if self.collectedCount >= self.totalCount {
+                if let url = self.recorder.exportAllRowsCSV() {
+                    self.lastExportURL = url
+                    self.statusMessage = "全角度の平均を保存・共有"
+                } else {
+                    self.statusMessage = "CSVの書き出しに失敗しました"
+                }
+                return
+            }
+
+            // まだ続く → 次角度に移動（ユーザーはプレートをセットして再度ボタン）
+            self.angleIndex = (self.angleIndex + 1) % self.angleSteps.count
+            let nextAngle = self.angleSteps[self.angleIndex]
+            self.guideTx?.sendSetAngle(angleDeg: nextAngle)
+            self.statusMessage = String(format: "次は %.0f°。プレートをセットして「この角度で5秒保存」を押してください。", nextAngle)
+        }
+    }
+
+    // 任意：最初の角度に戻したいとき
+    func initGuideToZero() {
+        angleIndex = 0
         guideTx?.start()
-        guideTx?.sendStart(epochMs: epochMs, periodSec: GUIDE_PERIOD_SEC)
-    }
-    
-    // MARK: - 保存停止＆CSVエクスポート（ガイド停止通知も）
-    @discardableResult
-    func stopRecordingAndExport() -> URL? {
-        isRecording = false
-        // ガイド停止通知
-        guideTx?.sendStop()
-        guideTx?.stop()
-        // 角度列付きCSVを書き出し
-        return recorder.stopAndExportCSV()
+        guideTx?.sendSetAngle(angleDeg: angleSteps[angleIndex])
+        statusMessage = String(format: "ガイドを %.0f° にセット", angleSteps[angleIndex])
     }
 }
